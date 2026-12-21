@@ -16,6 +16,44 @@ enum UpdateState: Sendable, Equatable {
     case failed(message: String)
 }
 
+enum UpdateReleaseNotes {
+    static func releasePage(for version: String) -> URL {
+        URL(string: "https://github.com/\(UpdateManager.repositorySlug)/releases/tag")!
+            .appending(component: tag(for: version))
+    }
+
+    static func request(for version: String) -> URLRequest {
+        let url = URL(string: "https://api.github.com/repos/\(UpdateManager.repositorySlug)/releases/tags")!
+            .appending(component: tag(for: version))
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    static func fetch(for version: String) async -> String? {
+        guard let (data, response) = try? await URLSession.shared.data(for: request(for: version)),
+              (response as? HTTPURLResponse)?.statusCode == 200
+        else { return nil }
+        return body(from: data, for: version)
+    }
+
+    static func body(from data: Data, for version: String) -> String? {
+        struct Release: Decodable {
+            let tag_name: String
+            let body: String?
+        }
+
+        guard let release = try? JSONDecoder().decode(Release.self, from: data),
+              release.tag_name == tag(for: version),
+              let notes = release.body?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !notes.isEmpty
+        else { return nil }
+        return notes
+    }
+
+    private static func tag(for version: String) -> String { "v\(version)" }
+}
+
 /// Wraps `AppUpdater` (mxcl/AppUpdater) to check GitHub Releases for newer,
 /// Developer ID-signed builds of OpenWritr and install them in place.
 ///
@@ -26,8 +64,9 @@ enum UpdateState: Sendable, Equatable {
 @Observable
 final class UpdateManager {
     /// Owner/repo hosting the signed release DMGs consulted by AppUpdater.
-    private static let repositoryOwner = "trsdn"
-    private static let repositoryName = "OpenWritr"
+    private nonisolated static let repositoryOwner = "trsdn"
+    private nonisolated static let repositoryName = "OpenWritr"
+    nonisolated static let repositorySlug = "\(repositoryOwner)/\(repositoryName)"
 
     /// UserDefaults key for the "automatically check for updates" preference.
     static let automaticCheckPreferenceKey = "automaticUpdateCheckEnabled"
@@ -41,8 +80,10 @@ final class UpdateManager {
     /// state and must not tear the app down themselves once this flips.
     private(set) var isInstalling = false
 
-    private let updater: AppUpdater
+    private let checkForUpdate: @MainActor () async throws -> Update?
     private var preparedUpdate: PreparedUpdate?
+    private var isChecking = false
+    private var manualCheckRequested = false
     private var lastAutomaticCheck: Date?
     private var automaticCheckTask: Task<Void, Never>?
 
@@ -65,7 +106,12 @@ final class UpdateManager {
     /// The Developer ID check still applies: the downloaded app must carry the same Team ID,
     /// signing identifier and bundle identifier as the installed one.
     init() {
-        updater = AppUpdater(owner: Self.repositoryOwner, repo: Self.repositoryName)
+        let updater = AppUpdater(owner: Self.repositoryOwner, repo: Self.repositoryName)
+        checkForUpdate = { try await updater.check() }
+    }
+
+    init(checkForUpdate: @escaping @MainActor () async throws -> Update?) {
+        self.checkForUpdate = checkForUpdate
     }
 
     var automaticCheckEnabled: Bool {
@@ -107,17 +153,29 @@ final class UpdateManager {
     /// Checks GitHub Releases for a newer, signature-validated build.
     /// Safe to call repeatedly (e.g. from a menu item); results are reflected in `state`.
     func checkForUpdates(userInitiated: Bool) async {
-        guard !isInstalling else { return }
+        guard !isInstalling, preparedUpdate == nil else { return }
+        if isChecking {
+            guard userInitiated else { return }
+            manualCheckRequested = true
+            state = .checking
+            return
+        }
+        isChecking = true
+        defer {
+            isChecking = false
+            manualCheckRequested = false
+        }
         if userInitiated {
+            manualCheckRequested = true
             state = .checking
         } else {
             lastAutomaticCheck = Date()
         }
 
         do {
-            guard let update = try await updater.check() else {
+            guard let update = try await checkForUpdate() else {
                 updateLog.info("No update available")
-                if userInitiated { state = .upToDate }
+                if manualCheckRequested { state = .upToDate }
                 return
             }
 
@@ -138,7 +196,7 @@ final class UpdateManager {
     /// Installs a previously prepared update and relaunches the app.
     /// Calls `onWillInstall` first so the host can stop recording/hotkey work.
     func installPreparedUpdate() async {
-        guard let prepared = preparedUpdate else { return }
+        guard !isInstalling, let prepared = preparedUpdate else { return }
         isInstalling = true
         state = .installing
         onWillInstall?()
@@ -157,10 +215,10 @@ final class UpdateManager {
 
     /// Discards a prepared update without installing it (e.g. user dismissed the prompt).
     func discardPreparedUpdate() async {
-        guard let prepared = preparedUpdate else { return }
+        guard !isInstalling, let prepared = preparedUpdate else { return }
         preparedUpdate = nil
-        await prepared.discard()
         state = .idle
+        await prepared.discard()
     }
 
     func dismissFailure() {

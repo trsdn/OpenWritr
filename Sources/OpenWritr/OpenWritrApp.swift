@@ -23,6 +23,7 @@ struct AppErrorPresentation: Sendable {
 
 enum AppState: Sendable {
     case idle
+    case modelSelectionRequired
     case loading
     case downloading(progress: Double)
     case ready
@@ -153,7 +154,14 @@ final class AppViewModel {
     private(set) var customEnhancementPrompts: [String: String] = [:]
     var appleIntelligenceAvailability = AppleIntelligenceEnhancer.currentAvailability()
 
-    let transcriptionManager: any Transcribing
+    private let transcriptionManager: any Transcribing
+    private(set) var transcriptionModel: TranscriptionModel?
+    private(set) var pendingTranscriptionModel: TranscriptionModel?
+    private(set) var cachedTranscriptionModels: Set<TranscriptionModel> = []
+    private(set) var transcriptionModelMessage: String?
+    private(set) var cohereCleanTranscript = false
+    private var isRemovingTranscriptionModel = false
+    @ObservationIgnored private var transcriptionLoadID: UUID?
     let grammarEnhancer: any TranscriptEnhancing
     @ObservationIgnored private let injectedAudioEngine: (any AudioCapturing)?
     @ObservationIgnored lazy var audioEngine: any AudioCapturing = injectedAudioEngine ?? AudioEngine()
@@ -161,8 +169,8 @@ final class AppViewModel {
     let pasteManager: any TextPasting
     let overlayPanel: any OverlayPresenting
     let soundManager = SoundManager()
-    let permissionsManager = PermissionsManager()
     let updateManager = UpdateManager()
+    var isUpdateReviewPresented = false
 
     private let captureDrainIdleDuration: Duration = .milliseconds(70)
     private let captureDrainTimeout: Duration = .milliseconds(350)
@@ -174,10 +182,11 @@ final class AppViewModel {
     private let audioDiagnostics: (AudioDeviceID?) -> String
     private let applicationPresenceController: any ApplicationPresenceControlling
     private let appPresenceDefaults: UserDefaults
+    private let transcriptionDefaults: UserDefaults
+    private let checkPermissions: @MainActor () async -> PermissionStatus
     private var didConfigure = false
     private var didAttemptInitialSetup = false
     private var isInitializing = false
-    private var modelsLoaded = false
     private var isOperational = false
     private var didShutdown = false
     @ObservationIgnored private var captureOperationID: UUID?
@@ -211,6 +220,10 @@ final class AppViewModel {
         applicationPresenceController: any ApplicationPresenceControlling =
             SystemApplicationPresenceController(),
         appPresenceDefaults: UserDefaults = .standard,
+        transcriptionDefaults: UserDefaults = .standard,
+        checkPermissions: @escaping @MainActor () async -> PermissionStatus = {
+            await PermissionsManager().checkAllPermissions()
+        },
         audioDiagnostics: @escaping (AudioDeviceID?) -> String = {
             AudioDiagnostics.current(selectedDeviceID: $0).summary
         }
@@ -230,11 +243,14 @@ final class AppViewModel {
         self.transientErrorDisplayDuration = transientErrorDisplayDuration
         self.applicationPresenceController = applicationPresenceController
         self.appPresenceDefaults = appPresenceDefaults
+        self.transcriptionDefaults = transcriptionDefaults
+        self.checkPermissions = checkPermissions
         self.pasteManager.onRestoreFailed = { [weak self] error in
             self?.handleClipboardRestoreFailure(error)
         }
         if startsOperational {
             configureAudioCallbacks()
+            transcriptionModel = .parakeet
             isOperational = true
             state = .ready
         }
@@ -342,7 +358,17 @@ final class AppViewModel {
         hotkeyManager.stop()
         defer { isInitializing = false }
 
-        let permissions = await permissionsManager.checkAllPermissions()
+        if transcriptionModel == nil {
+            await restoreSelectedTranscriptionModel()
+        }
+        guard !didShutdown else { return }
+        guard transcriptionModel != nil else {
+            state = .modelSelectionRequired
+            return
+        }
+
+        let permissions = await checkPermissions()
+        guard !didShutdown else { return }
         guard !Task.isCancelled else {
             presentInitializationError(
                 AppErrorPresentation(
@@ -356,45 +382,6 @@ final class AppViewModel {
         }
         guard permissions.allGranted else {
             presentInitializationError(permissionError(for: permissions))
-            return
-        }
-
-        if !modelsLoaded {
-            do {
-                try await transcriptionManager.loadModels { [weak self] progress in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isInitializing, !self.modelsLoaded, progress < 1.0 else {
-                            return
-                        }
-                        self.state = .downloading(progress: progress)
-                    }
-                }
-                modelsLoaded = true
-            } catch {
-                errorLogger.logError(
-                    "Model initialization failed: \(error.localizedDescription)"
-                )
-                presentInitializationError(
-                    errorPresentation(
-                        kind: .transcription,
-                        title: "Model Initialization Failed",
-                        error: error,
-                        defaultRecovery: "Check your network connection, then retry initialization."
-                    )
-                )
-                return
-            }
-        }
-
-        guard !Task.isCancelled else {
-            presentInitializationError(
-                AppErrorPresentation(
-                    kind: .transcription,
-                    title: "Initialization Interrupted",
-                    message: "OpenWritr initialization was interrupted.",
-                    recoverySuggestion: "Choose Retry Initialization."
-                )
-            )
             return
         }
 
@@ -486,6 +473,7 @@ final class AppViewModel {
 
     private func restorePreferences() {
         let defaults = UserDefaults.standard
+        cohereCleanTranscript = transcriptionDefaults.bool(forKey: "cohereCleanTranscript")
         appPresence = AppPresence.restored(
             from: appPresenceDefaults.string(forKey: "appPresence")
         )
@@ -795,10 +783,12 @@ final class AppViewModel {
     }
 
     func installAvailableUpdate() {
+        isUpdateReviewPresented = false
         Task { await updateManager.installPreparedUpdate() }
     }
 
     func dismissAvailableUpdate() {
+        isUpdateReviewPresented = false
         Task { await updateManager.discardPreparedUpdate() }
     }
 
@@ -820,6 +810,116 @@ final class AppViewModel {
 
     func savePreference(_ key: String, value: Any) {
         UserDefaults.standard.set(value, forKey: key)
+    }
+
+    var canManageTranscriptionModels: Bool {
+        guard !didShutdown, !isInitializing, pendingTranscriptionModel == nil,
+              !isRemovingTranscriptionModel, activeProcessingTask == nil,
+              pendingStartTask == nil, captureOperationID == nil
+        else { return false }
+        if case .initializationError = state { return initializationRetryID == nil }
+        if case .modelSelectionRequired = state { return true }
+        return state.isReady
+    }
+
+    func canRemoveTranscriptionModel(_ model: TranscriptionModel) -> Bool {
+        canManageTranscriptionModels && cachedTranscriptionModels.contains(model)
+            && model != transcriptionModel
+    }
+
+    func selectTranscriptionModel(_ model: TranscriptionModel) async {
+        guard canManageTranscriptionModels, model != transcriptionModel else { return }
+        let previousState = state
+        transcriptionModelMessage = nil
+        pendingTranscriptionModel = model
+        state = .loading
+        do {
+            try await loadTranscriptionModel(model, allowDownload: true)
+            if !didShutdown {
+                transcriptionModel = model
+                transcriptionDefaults.set(model.rawValue, forKey: "transcriptionModel")
+            }
+        } catch {
+            let fallback = transcriptionModel.map { " Selected model: \($0.label)." } ?? ""
+            transcriptionModelMessage = "Could not load \(model.label).\(fallback) \(error.localizedDescription)"
+        }
+        pendingTranscriptionModel = nil
+        guard !didShutdown else { return }
+        switch state {
+        case .loading, .downloading: state = previousState
+        default: break
+        }
+
+        guard transcriptionModel == model, !isOperational else { return }
+        if case .initializationError = state {
+            await retryInitialization()
+        } else {
+            await initialize()
+        }
+    }
+
+    private func restoreSelectedTranscriptionModel() async {
+        guard let stored = transcriptionDefaults.string(forKey: "transcriptionModel"),
+              let model = TranscriptionModel(rawValue: stored)
+        else {
+            cachedTranscriptionModels = await transcriptionManager.cachedModels()
+            return
+        }
+        pendingTranscriptionModel = model
+        defer { pendingTranscriptionModel = nil }
+        do {
+            try await loadTranscriptionModel(model, allowDownload: false)
+            if !didShutdown { transcriptionModel = model }
+        } catch {
+            transcriptionModelMessage = "\(model.label) couldn’t be loaded from disk. Select it again to retry, or choose another model."
+        }
+    }
+
+    private func loadTranscriptionModel(_ model: TranscriptionModel, allowDownload: Bool) async throws {
+        let loadID = UUID()
+        transcriptionLoadID = loadID
+        do {
+            try await transcriptionManager.loadModel(model, allowDownload: allowDownload) { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    guard let self, self.transcriptionLoadID == loadID, !self.didShutdown,
+                          progress > 0, progress < 1
+                    else { return }
+                    switch self.state {
+                    case .loading:
+                        self.state = .downloading(progress: progress)
+                    case .downloading(let previous) where progress >= previous:
+                        self.state = .downloading(progress: progress)
+                    default:
+                        break
+                    }
+                }
+            }
+        } catch {
+            transcriptionLoadID = nil
+            cachedTranscriptionModels = await transcriptionManager.cachedModels()
+            throw error
+        }
+        transcriptionLoadID = nil
+        cachedTranscriptionModels = await transcriptionManager.cachedModels()
+    }
+
+    func removeTranscriptionModel(_ model: TranscriptionModel) async {
+        guard canRemoveTranscriptionModel(model) else { return }
+        isRemovingTranscriptionModel = true
+        defer { isRemovingTranscriptionModel = false }
+        do {
+            try await transcriptionManager.removeModel(model)
+            transcriptionModelMessage = nil
+        } catch {
+            transcriptionModelMessage = "Could not remove \(model.label). \(error.localizedDescription)"
+        }
+        cachedTranscriptionModels = await transcriptionManager.cachedModels()
+    }
+
+    func setCohereCleanTranscript(_ enabled: Bool) {
+        guard canManageTranscriptionModels, transcriptionModel?.supportsBuiltInCleanup == true else { return }
+        cohereCleanTranscript = enabled
+        transcriptionDefaults.set(enabled, forKey: "cohereCleanTranscript")
     }
 
     /// Audio failures are filed as public issues, so they carry a privacy-safe device summary
@@ -1406,6 +1506,8 @@ final class AppViewModel {
         guard state.isReady || isTransientErrorState,
               isOperational,
               !didShutdown,
+              pendingTranscriptionModel == nil,
+              !isRemovingTranscriptionModel,
               activeProcessingTask == nil,
               pendingStartTask == nil,
               captureOperationID == nil
@@ -1625,7 +1727,10 @@ final class AppViewModel {
 
         do {
             let transcriptionSamples = TranscriptionInput.paddedIfNeeded(samples)
-            let text = try await transcriptionManager.transcribe(samples: transcriptionSamples)
+            let text = try await transcriptionManager.transcribe(
+                samples: transcriptionSamples,
+                clean: transcriptionModel?.supportsBuiltInCleanup == true && cohereCleanTranscript
+            )
             guard captureOperationIsCurrent(
                 operationID: operationID,
                 handle: handle,
@@ -2076,6 +2181,8 @@ struct OpenWritrApp: App {
                 Image(systemName: "ellipsis.circle")
             case .enhancing:
                 Image(systemName: "sparkles")
+            case .modelSelectionRequired:
+                Image(systemName: "mic.slash")
             case .loading:
                 Image(systemName: "circle.dashed")
             case .downloading:

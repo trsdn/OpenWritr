@@ -542,6 +542,124 @@ struct AppViewModelDictationFlowTests {
         #expect(viewModel.state.isReady)
     }
 
+    @Test(arguments: [Set<TranscriptionModel>(), [.parakeet]])
+    func firstLaunchWaitsForExplicitModelSelection(cached: Set<TranscriptionModel>) async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let dependencies = makeDependencies(samples: [], transcriptions: [])
+        dependencies.transcriber.cached = cached
+        let viewModel = dependencies.makeViewModel(startsOperational: false, transcriptionDefaults: defaults)
+        defer { viewModel.shutdown() }
+
+        await viewModel.setup()
+
+        guard case .modelSelectionRequired = viewModel.state else {
+            Issue.record("Expected OpenWritr to wait for a model selection.")
+            return
+        }
+        #expect(viewModel.canManageTranscriptionModels)
+        #expect(viewModel.transcriptionModel == nil)
+        #expect(dependencies.transcriber.loadRequests.isEmpty)
+        #expect(viewModel.cachedTranscriptionModels == cached)
+
+        await viewModel.selectTranscriptionModel(.cohereNano)
+
+        #expect(dependencies.transcriber.loadRequests == [.init(model: .cohereNano, allowDownload: true)])
+        #expect(viewModel.transcriptionModel == .cohereNano)
+        #expect(defaults.string(forKey: "transcriptionModel") == TranscriptionModel.cohereNano.rawValue)
+    }
+
+    @Test(arguments: [TranscriptionModel.cohereFull, .parakeetUltra], [false, true])
+    func startupRestoresSelectionWithoutDownloading(model: TranscriptionModel, cached: Bool) async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(model.rawValue, forKey: "transcriptionModel")
+        let dependencies = makeDependencies(samples: [], transcriptions: [])
+        dependencies.transcriber.cached = cached ? [model, .parakeet] : [.parakeet]
+        let viewModel = dependencies.makeViewModel(startsOperational: false, transcriptionDefaults: defaults)
+        defer { viewModel.shutdown() }
+
+        await viewModel.setup()
+
+        #expect(dependencies.transcriber.loadRequests == [.init(model: model, allowDownload: false)])
+        #expect(viewModel.transcriptionModel == (cached ? model : nil))
+        if !cached {
+            #expect(viewModel.canManageTranscriptionModels)
+            #expect(viewModel.transcriptionModelMessage != nil)
+            await viewModel.selectTranscriptionModel(model)
+
+            #expect(dependencies.transcriber.loadRequests == [
+                .init(model: model, allowDownload: false),
+                .init(model: model, allowDownload: true),
+            ])
+            #expect(viewModel.transcriptionModel == model)
+        }
+    }
+
+    @Test func switchingToUltraDoesNotApplyCohereCleanup() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let dependencies = makeDependencies(
+            samples: [audibleSamples(count: 16_000)],
+            transcriptions: [.success("Synthetic transcript.")]
+        )
+        let viewModel = dependencies.makeViewModel(transcriptionDefaults: defaults)
+        defer { viewModel.shutdown() }
+        viewModel.soundEnabled = false
+
+        await viewModel.selectTranscriptionModel(.cohereNano)
+        viewModel.setCohereCleanTranscript(true)
+        await viewModel.selectTranscriptionModel(.parakeetUltra)
+        viewModel.setCohereCleanTranscript(false)
+        #expect(viewModel.cohereCleanTranscript)
+        #expect(defaults.string(forKey: "transcriptionModel") == TranscriptionModel.parakeetUltra.rawValue)
+
+        viewModel.startListening()
+        viewModel.startProcessingStoppedRecording(shortcut: RecordingShortcut())
+        await waitUntil { dependencies.paster.pastedTexts.count == 1 }
+        #expect(dependencies.transcriber.cleanupRequests == [false])
+    }
+
+    @Test func switchingModelsAllowsRemovingOnlyTheInactiveDownload() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let dependencies = makeDependencies(samples: [], transcriptions: [])
+        dependencies.transcriber.cached = [.parakeet]
+        let viewModel = dependencies.makeViewModel(transcriptionDefaults: defaults)
+        defer { viewModel.shutdown() }
+
+        await viewModel.selectTranscriptionModel(.cohereNano)
+        await viewModel.removeTranscriptionModel(.cohereNano)
+        #expect(viewModel.cachedTranscriptionModels == [.parakeet, .cohereNano])
+
+        await viewModel.removeTranscriptionModel(.parakeet)
+        #expect(viewModel.cachedTranscriptionModels == [.cohereNano])
+        #expect(dependencies.transcriber.removed == [.parakeet])
+        #expect(defaults.string(forKey: "transcriptionModel") == TranscriptionModel.cohereNano.rawValue)
+    }
+
+    @Test func failedModelSwitchKeepsPreviousModelAndAllowsRemovingPartialDownload() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let dependencies = makeDependencies(samples: [], transcriptions: [])
+        dependencies.transcriber.cached = [.parakeet]
+        dependencies.transcriber.failingModel = .cohereFull
+        let viewModel = dependencies.makeViewModel(transcriptionDefaults: defaults)
+        defer { viewModel.shutdown() }
+
+        await viewModel.selectTranscriptionModel(.cohereFull)
+
+        #expect(viewModel.transcriptionModel == .parakeet)
+        #expect(viewModel.state.isReady)
+        #expect(defaults.object(forKey: "transcriptionModel") == nil)
+        #expect(viewModel.canRemoveTranscriptionModel(.cohereFull))
+    }
+
     private func recordAndStop(
         _ viewModel: AppViewModel,
         mode: RecordingShortcutMode = .normal,
@@ -630,7 +748,9 @@ private struct DictationDependencies {
     let errorLogger: RecordingErrorLogger
 
     func makeViewModel(
-        transientErrorDisplayDuration: Duration = .milliseconds(10)
+        transientErrorDisplayDuration: Duration = .milliseconds(10),
+        startsOperational: Bool = true,
+        transcriptionDefaults: UserDefaults = .standard
     ) -> AppViewModel {
         AppViewModel(
             audioEngine: audio,
@@ -639,15 +759,24 @@ private struct DictationDependencies {
             pasteManager: paster,
             overlayPanel: overlay,
             errorLogger: errorLogger,
-            startsOperational: true,
+            startsOperational: startsOperational,
             doneDisplayDuration: .milliseconds(1),
             pasteAgainDelay: .milliseconds(1),
             transientErrorDisplayDuration: transientErrorDisplayDuration,
+            applicationPresenceController: NoOpPresenceController(),
+            appPresenceDefaults: transcriptionDefaults,
+            transcriptionDefaults: transcriptionDefaults,
+            checkPermissions: { PermissionStatus(microphone: false, accessibility: false) },
             audioDiagnostics: { selected in
                 "selection=\(selected.map { "explicit:\($0)" } ?? "system-default") synthetic"
             }
         )
     }
+}
+
+@MainActor
+private struct NoOpPresenceController: ApplicationPresenceControlling {
+    func apply(_ presence: AppPresence, activate: Bool) -> Bool { true }
 }
 
 @MainActor
@@ -724,6 +853,11 @@ private final class FakeAudioCapture: AudioCapturing, @unchecked Sendable {
 }
 
 private final class FakeTranscriber: Transcribing, @unchecked Sendable {
+    struct LoadRequest: Equatable {
+        let model: TranscriptionModel
+        let allowDownload: Bool
+    }
+
     enum Behavior {
         case success(String)
         case failure(any Error)
@@ -733,6 +867,11 @@ private final class FakeTranscriber: Transcribing, @unchecked Sendable {
     private var behaviors: [Behavior]
     private var suspendedContinuation: CheckedContinuation<String, any Error>?
     private(set) var receivedSamples: [[Float]] = []
+    private(set) var cleanupRequests: [Bool] = []
+    var cached: Set<TranscriptionModel> = []
+    var failingModel: TranscriptionModel?
+    private(set) var loadRequests: [LoadRequest] = []
+    private(set) var removed: [TranscriptionModel] = []
 
     init(behaviors: [Behavior]) {
         self.behaviors = behaviors
@@ -742,12 +881,28 @@ private final class FakeTranscriber: Transcribing, @unchecked Sendable {
         receivedSamples.count
     }
 
-    func loadModels(progressHandler: @escaping @Sendable (Double) -> Void) async throws {
+    func loadModel(
+        _ model: TranscriptionModel,
+        allowDownload: Bool,
+        progressHandler: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        loadRequests.append(LoadRequest(model: model, allowDownload: allowDownload))
+        guard allowDownload || cached.contains(model) else { throw TranscriptionError.modelNotDownloaded }
+        cached.insert(model)
+        if model == failingModel { throw TestFailure.missingBehavior }
         progressHandler(1)
     }
 
-    func transcribe(samples: [Float]) async throws -> String {
+    func cachedModels() async -> Set<TranscriptionModel> { cached }
+
+    func removeModel(_ model: TranscriptionModel) async throws {
+        removed.append(model)
+        cached.remove(model)
+    }
+
+    func transcribe(samples: [Float], clean: Bool) async throws -> String {
         receivedSamples.append(samples)
+        cleanupRequests.append(clean)
         guard !behaviors.isEmpty else {
             throw TestFailure.missingBehavior
         }

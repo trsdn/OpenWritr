@@ -28,6 +28,14 @@ enum SettingsWindowPresentation {
         NSApplication.shared.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }
+
+    static func open(_ openSettings: OpenSettingsAction) {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        openSettings()
+        DispatchQueue.main.async {
+            bringToFront()
+        }
+    }
 }
 
 struct OpenSettingsButton: View {
@@ -35,11 +43,7 @@ struct OpenSettingsButton: View {
 
     var body: some View {
         Button {
-            NSApplication.shared.activate(ignoringOtherApps: true)
-            openSettings()
-            DispatchQueue.main.async {
-                SettingsWindowPresentation.bringToFront()
-            }
+            SettingsWindowPresentation.open(openSettings)
         } label: {
             Label("Settings…", systemImage: "gearshape")
         }
@@ -76,6 +80,8 @@ struct SettingsView: View {
     @State private var showPromptSwitchConfirmation = false
     @State private var showPromptOverwriteConfirmation = false
     @State private var showPromptResetConfirmation = false
+    @State private var modelToRemove: TranscriptionModel?
+    @State private var showModelRemovalConfirmation = false
 
     var body: some View {
         Form {
@@ -140,6 +146,85 @@ struct SettingsView: View {
                         viewModel.savePreference("soundEnabled", value: $0)
                     }
                 ))
+            }
+
+            Section("Transcription") {
+                Picker("Transcription Model", selection: Binding(
+                    get: { viewModel.pendingTranscriptionModel ?? viewModel.transcriptionModel },
+                    set: { model in
+                        guard let model else { return }
+                        Task { await viewModel.selectTranscriptionModel(model) }
+                    }
+                )) {
+                    if viewModel.transcriptionModel == nil {
+                        Text("Choose a Model").tag(nil as TranscriptionModel?)
+                    }
+                    ForEach(TranscriptionModel.allCases) { model in
+                        Text(model.label).tag(Optional(model))
+                    }
+                }
+                .disabled(!viewModel.canManageTranscriptionModels)
+
+                Text(
+                    "Transcription runs on this Mac. Only the model you choose is downloaded. Approximate sizes: "
+                    + "Parakeet v3 \(TranscriptionModel.parakeet.downloadSize), "
+                    + "Parakeet Ultra \(TranscriptionModel.parakeetUltra.downloadSize), "
+                    + "Cohere Nano \(TranscriptionModel.cohereNano.downloadSize), "
+                    + "Cohere Full \(TranscriptionModel.cohereFull.downloadSize)."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                if case .downloading(let progress) = viewModel.state {
+                    ProgressView("Downloading transcription model…", value: progress)
+                } else if viewModel.pendingTranscriptionModel != nil {
+                    ProgressView("Loading transcription model…")
+                }
+
+                if viewModel.transcriptionModel?.supportsBuiltInCleanup == true {
+                    Toggle("Use Cohere’s Built-In Cleanup", isOn: Binding(
+                        get: { viewModel.cohereCleanTranscript },
+                        set: { viewModel.setCohereCleanTranscript($0) }
+                    ))
+                    .disabled(!viewModel.canManageTranscriptionModels)
+                    Text("Removes some fillers and repetitions on this Mac. Enhanced Mode remains separate.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                ForEach(TranscriptionModel.allCases.filter { viewModel.cachedTranscriptionModels.contains($0) }) { model in
+                    LabeledContent(model.label) {
+                        if model == viewModel.transcriptionModel && !viewModel.canRemoveTranscriptionModel(model) {
+                            Text("Selected")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Button("Remove…", role: .destructive) {
+                                modelToRemove = model
+                                showModelRemovalConfirmation = true
+                            }
+                            .accessibilityLabel("Remove \(model.label)")
+                            .disabled(!viewModel.canRemoveTranscriptionModel(model))
+                        }
+                    }
+                }
+
+                if let message = viewModel.transcriptionModelMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(Color.warningText)
+                }
+            }
+            .alert("Remove Transcription Model?", isPresented: $showModelRemovalConfirmation, presenting: modelToRemove) { model in
+                Button("Remove \(model.label)", role: .destructive) {
+                    Task { await viewModel.removeTranscriptionModel(model) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { model in
+                if model == .parakeet || model == .parakeetUltra {
+                    Text("This removes the model from the shared FluidAudio cache. Other FluidAudio apps may need to download it again.")
+                } else {
+                    Text("\(model.label) will be downloaded again if you select it later.")
+                }
             }
 
             Section("Enhancement") {
@@ -384,8 +469,14 @@ struct SettingsView: View {
                     }
                 ))
 
-                Button("Check for Updates Now…") {
-                    viewModel.checkForUpdates()
+                if case .readyToInstall = viewModel.updateManager.state {
+                    Button("Review Update…") {
+                        viewModel.isUpdateReviewPresented = true
+                    }
+                } else {
+                    Button("Check for Updates Now") {
+                        viewModel.checkForUpdates()
+                    }
                 }
 
                 Text(updateStatusMessage)
@@ -406,6 +497,15 @@ struct SettingsView: View {
             guard snapshotConfiguration == nil else { return }
             viewModel.refreshInputDevices()
             viewModel.refreshAppleIntelligenceAvailability()
+        }
+        .sheet(isPresented: $viewModel.isUpdateReviewPresented) {
+            if case .readyToInstall(let version) = viewModel.updateManager.state {
+                UpdateReviewView(
+                    version: version,
+                    install: viewModel.installAvailableUpdate,
+                    later: viewModel.dismissAvailableUpdate
+                )
+            }
         }
         .confirmationDialog(
             "Switch cleanup target?",
@@ -573,7 +673,7 @@ struct SettingsView: View {
         case .downloading(let version):
             return "Downloading OpenWritr \(version)…"
         case .readyToInstall(let version):
-            return "OpenWritr \(version) is ready. Use the menu bar item to install & relaunch."
+            return "OpenWritr \(version) is ready. Review the release notes before installing."
         case .installing:
             return "Installing update and relaunching…"
         case .failed(let message):

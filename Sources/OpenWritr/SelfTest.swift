@@ -3,7 +3,7 @@ import Foundation
 
 /// Non-interactive check of the shipped transcription pipeline.
 ///
-/// Usage: `OpenWritr --self-test <audio-file> <expected words…>`
+/// Usage: `OpenWritr [--asr-model <id>] [--clean-transcript] --self-test <audio-file> <expected words…>`
 ///
 /// Loads the speech model, transcribes the file with the same code path as a
 /// recording, and exits 0 only if every expected word appears in the transcript.
@@ -17,14 +17,25 @@ enum SelfTest {
         }
         let path = arguments[flag + 1]
         let expected = Array(arguments.dropFirst(flag + 2))
+        let options = arguments[..<flag]
+        let model: TranscriptionModel
+        if let modelFlag = options.firstIndex(of: "--asr-model") {
+            guard modelFlag + 1 < flag,
+                  let selected = TranscriptionModel(rawValue: arguments[modelFlag + 1])
+            else { fail("--asr-model must be one of: \(TranscriptionModel.allCases.map(\.rawValue).joined(separator: ", "))") }
+            model = selected
+        } else {
+            model = .parakeet
+        }
+        let clean = options.contains("--clean-transcript")
 
         Task {
             do {
                 let samples = try loadSamples(path: path)
                 print("self-test: loaded \(samples.count) samples (16 kHz mono)")
                 let manager = TranscriptionManager()
-                try await manager.loadModels { _ in }
-                let transcript = try await manager.transcribe(samples: samples)
+                try await manager.loadModel(model, allowDownload: true) { _ in }
+                let transcript = try await manager.transcribe(samples: samples, clean: clean)
                 print("self-test: transcript=\"\(transcript)\"")
                 let missing = missingWords(expected: expected, in: transcript)
                 if missing.isEmpty {

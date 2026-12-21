@@ -44,7 +44,7 @@ Full flow:
 2. `HotkeyManager` fires `onRecordingStarted` from a `CGEvent` tap (needs Accessibility permission).
 3. `AudioEngine` captures 16 kHz PCM into a float buffer and publishes raw RMS levels.
 4. On release, `AppViewModel.stopListeningAndTranscribe()` runs.
-5. `TranscriptionManager` transcribes through `FluidAudio.AsrManager` (Parakeet, downloaded on first launch).
+5. `TranscriptionManager` transcribes on-device through FluidAudio and Core ML: Parakeet v3, Parakeet Ultra, Cohere Transcribe 2 Nano, or Full. Only an explicit selection in Settings can trigger a model download; startup restores the selected model from disk. Optional Cohere cleanup and removal of unused downloads also live in Settings.
 6. With Enhanced Mode on, `GrammarEnhancer` routes cleanup to Copilot, an OpenAI-compatible API, or Apple Intelligence.
 7. `PasteManager` simulates Cmd+V, saving and restoring the clipboard around the keystroke.
 8. `OverlayPanel` shows a borderless, voice-reactive HUD at the bottom center throughout.
