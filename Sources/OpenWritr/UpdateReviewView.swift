@@ -43,6 +43,7 @@ struct UpdateReviewView: View {
                 Button("Later", role: .cancel, action: later)
                     .keyboardShortcut(.cancelAction)
                 Button("Install & Relaunch", action: install)
+                    .keyboardShortcut(.defaultAction)
             }
         }
         .padding(24)
