@@ -80,9 +80,10 @@ final class UpdateManager {
     /// state and must not tear the app down themselves once this flips.
     private(set) var isInstalling = false
 
-    private let updater: AppUpdater
+    private let checkForUpdate: @MainActor () async throws -> Update?
     private var preparedUpdate: PreparedUpdate?
     private var isChecking = false
+    private var manualCheckRequested = false
     private var lastAutomaticCheck: Date?
     private var automaticCheckTask: Task<Void, Never>?
 
@@ -105,7 +106,12 @@ final class UpdateManager {
     /// The Developer ID check still applies: the downloaded app must carry the same Team ID,
     /// signing identifier and bundle identifier as the installed one.
     init() {
-        updater = AppUpdater(owner: Self.repositoryOwner, repo: Self.repositoryName)
+        let updater = AppUpdater(owner: Self.repositoryOwner, repo: Self.repositoryName)
+        checkForUpdate = { try await updater.check() }
+    }
+
+    init(checkForUpdate: @escaping @MainActor () async throws -> Update?) {
+        self.checkForUpdate = checkForUpdate
     }
 
     var automaticCheckEnabled: Bool {
@@ -147,19 +153,29 @@ final class UpdateManager {
     /// Checks GitHub Releases for a newer, signature-validated build.
     /// Safe to call repeatedly (e.g. from a menu item); results are reflected in `state`.
     func checkForUpdates(userInitiated: Bool) async {
-        guard !isInstalling, !isChecking, preparedUpdate == nil else { return }
+        guard !isInstalling, preparedUpdate == nil else { return }
+        if isChecking {
+            guard userInitiated else { return }
+            manualCheckRequested = true
+            state = .checking
+            return
+        }
         isChecking = true
-        defer { isChecking = false }
+        defer {
+            isChecking = false
+            manualCheckRequested = false
+        }
         if userInitiated {
+            manualCheckRequested = true
             state = .checking
         } else {
             lastAutomaticCheck = Date()
         }
 
         do {
-            guard let update = try await updater.check() else {
+            guard let update = try await checkForUpdate() else {
                 updateLog.info("No update available")
-                if userInitiated { state = .upToDate }
+                if manualCheckRequested { state = .upToDate }
                 return
             }
 

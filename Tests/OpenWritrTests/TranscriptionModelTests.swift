@@ -3,6 +3,17 @@ import Testing
 @testable import OpenWritr
 
 struct TranscriptionModelTests {
+    @Test func acceptsCompleteCohereTranscripts() throws {
+        #expect(try CohereTranscriptValidator.validatedText("Complete transcript", cappedWindows: 0)
+            == "Complete transcript")
+    }
+
+    @Test func rejectsCappedCohereTranscripts() {
+        #expect(throws: TranscriptionError.incompleteCohereTranscript) {
+            try CohereTranscriptValidator.validatedText("Incomplete transcript", cappedWindows: 1)
+        }
+    }
+
     @Test(arguments: TranscriptionModel.allCases)
     func cacheOnlyLoadRejectsAnUndownloadedModel(model: TranscriptionModel) async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)

@@ -163,10 +163,23 @@ actor TranscriptionManager: Transcribing {
             var decoderState = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
             return try await manager.transcribe(input, decoderState: &decoderState).text
         case .cohere(let pipeline, let models):
-            return try await pipeline.transcribeLong(
+            let result = try await pipeline.transcribeLong(
                 audio: samples, models: models, language: nil, transcriptMode: clean ? .clean : .verbatim
-            ).text
+            )
+            return try CohereTranscriptValidator.validatedText(
+                result.text,
+                cappedWindows: result.cappedWindows
+            )
         }
+    }
+}
+
+enum CohereTranscriptValidator {
+    static func validatedText(_ text: String, cappedWindows: Int) throws -> String {
+        guard cappedWindows == 0 else {
+            throw TranscriptionError.incompleteCohereTranscript
+        }
+        return text
     }
 }
 
@@ -189,6 +202,7 @@ enum TranscriptionError: Error, LocalizedError {
     case notReady
     case modelNotDownloaded
     case modelInUse
+    case incompleteCohereTranscript
 
     var errorDescription: String? {
         switch self {
@@ -198,6 +212,8 @@ enum TranscriptionError: Error, LocalizedError {
             return "Transcription model is not downloaded."
         case .modelInUse:
             return "Switch to a different transcription model before removing this one."
+        case .incompleteCohereTranscript:
+            return "Cohere could not transcribe the full recording. Try a shorter recording or switch to another model."
         }
     }
 }
