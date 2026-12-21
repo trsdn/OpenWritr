@@ -7,7 +7,7 @@ let package = Package(
         .macOS(.v14)
     ],
     dependencies: [
-        .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.7.9"),
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.7"),
         .package(url: "https://github.com/mxcl/AppUpdater.git", from: "4.1.2")
     ],
     targets: [

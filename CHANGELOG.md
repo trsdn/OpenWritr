@@ -5,6 +5,16 @@ All notable changes to OpenWritr will be documented in this file.
 Each release's notes on GitHub are generated from its section here, and the
 broker publication handoff fails when the section for a tag is missing or empty.
 
+## [Unreleased]
+
+## [1.8.0] — 2026-12-21
+
+### Added
+- Choose Parakeet, Cohere Transcribe 2 Nano, or Cohere Transcribe 2 Full in Settings. All three transcribe on-device. OpenWritr downloads a model only when you select it, including on first use.
+- Parakeet Ultra is an additional on-device transcription option in Settings, using Core ML with the Neural Engine enabled. Existing model selections are unchanged.
+- Cohere models can optionally remove some fillers and repetitions without a separate cleanup request. Unused transcription models can be removed from Settings to reclaim disk space.
+- Review the new version's release notes in OpenWritr before installing an update.
+
 ## [1.7.5] — 2026-10-29
 
 ### Fixed

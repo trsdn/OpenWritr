@@ -17,7 +17,7 @@
 ## How It Works
 
 1. **Hold the hotkey** — start a normal transcription, or hold `Shift + hotkey` for enhanced cleanup
-2. **Release** — audio is transcribed locally via NVIDIA Parakeet TDT v3 on the Neural Engine
+2. **Release** — audio is transcribed locally with the Core ML model you selected in Settings
 3. **Text appears** — the result is pasted into the focused app, with optional cleanup via Apple Intelligence, Copilot, or an OpenAI-compatible API. Hold `Option + hotkey` to replace the clipboard instead, without pasting.
 
 The bottom-center recording indicator uses a live, voice-reactive waveform. Listening, transcription, enhancement, completion, and error states share the same compact borderless design.
@@ -25,6 +25,8 @@ The bottom-center recording indicator uses a live, voice-reactive waveform. List
 OpenWritr starts as a menu bar utility. In **Settings → App → Show OpenWritr In**, you can instead show it only in the Dock or in both the Dock and menu bar. Dock modes also make OpenWritr available in Command-Tab; use the OpenWritr app menu or `Command-,` to reopen Settings.
 
 ## Performance
+
+The figures below are for the default Parakeet model.
 
 | Metric | Value |
 |--------|-------|
@@ -98,7 +100,23 @@ Download the latest signed app from [Releases](https://github.com/trsdn/OpenWrit
 
 To build from source, follow **Setup** and **Run** in [AGENTS.md](AGENTS.md#setup). Building the signed app needs a Developer ID Application or Apple Development certificate in your keychain.
 
-Then grant **Microphone** and **Accessibility** permissions when prompted. The Parakeet model downloads automatically (~460 MB).
+Choose a transcription model in Settings, then grant **Microphone** and **Accessibility** permissions when prompted.
+
+### Transcription models
+
+In **Settings → Transcription**, choose **Parakeet v3** (recommended; ~460 MB),
+**Parakeet Ultra** (~630 MB), **Cohere Transcribe 2 Nano** (~500 MB), or
+**Cohere Transcribe 2 Full** (~4 GB).
+OpenWritr downloads a model only when you select it. On later launches, it loads
+the previous selection from disk without downloading again. Inference runs on-device
+through Core ML; no Python or account is needed. To reclaim space, switch to
+another model and choose **Remove…** next to the unused download.
+
+Cohere's optional built-in cleanup removes some fillers and repetitions locally.
+It is separate from Enhanced Mode and does not replace a full cleanup pass.
+
+Experimental ASR model comparisons, including Cohere Transcribe 2, live in the
+separate [`trsdn/asr-bench`](https://github.com/trsdn/asr-bench) repository.
 
 ### Cleanup model evaluation
 
@@ -231,13 +249,13 @@ OpenWritr checks `trsdn/OpenWritr` GitHub Releases for newer, Developer ID-signe
 
   | Destination | Purpose | When |
   |---|---|---|
-  | Hugging Face (`FluidInference/parakeet-tdt-0.6b-v3-coreml`) | Download the speech model, about 460 MB | First launch |
+  | Hugging Face (FluidInference Core ML model repositories) | Download transcription model files only | When you select a model that needs to be downloaded |
   | GitHub Releases (`trsdn/OpenWritr`) | Check for and download updates | About every 24 hours; switch off in **Settings → Updates** |
   | GitHub Copilot, through the `copilot` CLI | Cleanup, if you chose a Copilot model | Only with Enhanced Mode |
   | The base URL you enter for an OpenAI-compatible API | Cleanup and model listing | Only with Enhanced Mode on that provider |
 
-- **Stored on your Mac:** preferences and custom cleanup prompts in the `com.openwritr.app` `UserDefaults` domain; API keys in your macOS Keychain; the speech model in `~/Library/Application Support/FluidAudio/Models`. While pasting, the clipboard is saved and restored around the keystroke.
-- **Deleting it:** remove the app, then `defaults delete com.openwritr.app`, delete the Keychain items for OpenWritr in Keychain Access, and delete the `FluidAudio` folder above. Nothing else persists across launches, and no transcript history is kept.
+- **Stored on your Mac:** preferences and custom cleanup prompts in the `com.openwritr.app` `UserDefaults` domain; API keys in your macOS Keychain; Parakeet in the shared `~/Library/Application Support/FluidAudio/Models` cache and Cohere models in `~/Library/Application Support/OpenWritr/Models`. While pasting, the clipboard is saved and restored around the keystroke.
+- **Deleting it:** remove the app, then `defaults delete com.openwritr.app`, delete the Keychain items for OpenWritr in Keychain Access, and remove the downloaded model folders. The FluidAudio cache may also be used by other apps. No transcript history is kept.
 
 ## Accessibility
 

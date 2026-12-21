@@ -3,6 +3,7 @@ import SwiftUI
 struct MenuBarView: View {
     @Bindable var viewModel: AppViewModel
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -103,8 +104,10 @@ struct MenuBarView: View {
         switch viewModel.state {
         case .idle:
             return "Initializing…"
+        case .modelSelectionRequired:
+            return "Choose a Transcription Model in Settings"
         case .loading:
-            return "Loading Model…"
+            return viewModel.pendingTranscriptionModel == nil ? "Initializing…" : "Loading Model…"
         case .downloading(let progress):
             return "Downloading Model (\(Int(progress * 100))%)…"
         case .ready:
@@ -219,7 +222,7 @@ struct MenuBarView: View {
     private var updateSection: some View {
         switch viewModel.updateManager.state {
         case .idle, .upToDate:
-            Button("Check for Updates…") {
+            Button("Check for Updates") {
                 viewModel.checkForUpdates()
             }
             if case .upToDate = viewModel.updateManager.state {
@@ -239,8 +242,9 @@ struct MenuBarView: View {
             Text("OpenWritr \(version) is ready to install.")
                 .font(.caption)
                 .padding(.horizontal, 4)
-            Button("Install & Relaunch…") {
-                viewModel.installAvailableUpdate()
+            Button("Review Update…") {
+                viewModel.isUpdateReviewPresented = true
+                SettingsWindowPresentation.open(openSettings)
             }
             Button("Later") {
                 viewModel.dismissAvailableUpdate()
@@ -255,7 +259,7 @@ struct MenuBarView: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 4)
                 .fixedSize(horizontal: false, vertical: true)
-            Button("Check for Updates…") {
+            Button("Check for Updates") {
                 viewModel.checkForUpdates()
             }
             Divider()
